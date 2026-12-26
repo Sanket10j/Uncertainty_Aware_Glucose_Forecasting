@@ -10,7 +10,7 @@ from .data import HISTORY, Windows
 from .model import Forecaster, train_model
 from .uncertainty import Prediction, correction, raw_forecast, widen
 
-METHODS = ("quantile", "gaussian", "dropout", "ensemble", "evidential", "tube")
+METHODS = ("quantile", "gaussian", "mixture", "dropout", "ensemble", "evidential", "tube")
 
 
 @torch.inference_mode()
@@ -18,11 +18,12 @@ def predict_batches(models, history, method, seed):
     with torch.random.fork_rng(devices=[]):
         torch.random.default_generator.manual_seed(seed)
         chunks = [raw_forecast(models, x, method) for x in history.split(256)]
-    bands, low, high = zip(*chunks)
+    bands, low, high, variance = zip(*chunks)
     return (
         torch.cat(bands),
         None if low[0] is None else torch.cat(low),
         None if high[0] is None else torch.cat(high),
+        None if variance[0] is None else torch.cat(variance),
     )
 
 
@@ -49,8 +50,8 @@ class ForecastModel:
                 offset = torch.stack([offset[pid] for pid in person.tolist()])
             except KeyError as error:
                 raise ValueError("No validation offset for this person") from error
-        raw, low, high = predict_batches(self.models, history, self.method, self.seed)
-        return Prediction(raw, widen(raw, offset), low, high)
+        raw, low, high, variance = predict_batches(self.models, history, self.method, self.seed)
+        return Prediction(raw, widen(raw, offset), low, high, variance)
 
 
 def fit(
@@ -74,7 +75,7 @@ def fit(
     count = 3 if method == "ensemble" else 1
     head = "gaussian" if method in ("dropout", "ensemble") else method
     models = [train_model(train, head, seed + i, epochs) for i in range(count)]
-    bands, _, _ = predict_batches(models, calibration.history, method, seed + 10)
+    bands, _, _, _ = predict_batches(models, calibration.history, method, seed + 10)
     if calibrator == "adaptive":
         offset = adaptive_offsets(bands, calibration.target, calibration.person)
     else:

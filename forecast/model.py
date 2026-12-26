@@ -6,6 +6,7 @@ from torch.nn import functional as F
 
 from .data import HISTORY, HORIZONS, Windows
 from .losses import evidential_loss, tube_loss
+from .mixture import COMPONENTS, mixture_nll, mixture_parameters
 
 UNIT = 20.0  # one model unit of glucose change, in mg/dL
 
@@ -14,7 +15,8 @@ class Forecaster(nn.Module):
     def __init__(self, head: str):
         super().__init__()
         self.kind = head
-        outputs = {"quantile": 3, "gaussian": 2, "evidential": 4, "tube": 2}
+        outputs = {"quantile": 3, "gaussian": 2, "evidential": 4, "tube": 2,
+                   "mixture": 3 * COMPONENTS}
         self.embed = nn.Linear(2, 24)
         self.position = nn.Parameter(torch.randn(HISTORY, 24) * 0.05)
         self.encoder = nn.TransformerEncoderLayer(
@@ -28,6 +30,8 @@ class Forecaster(nn.Module):
         features = torch.stack((history / 100 - 1, change / 5), dim=-1)
         state = self.encoder(self.embed(features) + self.position)[:, -1]
         raw = self.head(state).reshape(len(history), len(HORIZONS), -1)
+        if self.kind == "mixture":
+            return mixture_parameters(raw)
         center = raw[..., 0]
         sizes = F.softplus(raw[..., 1:]) + 0.02
         if self.kind == "evidential":
@@ -45,6 +49,8 @@ class Forecaster(nn.Module):
     def loss(self, history: Tensor, target: Tensor) -> Tensor:
         change = (target - history[:, -1:]) / UNIT
         out = self(history)
+        if self.kind == "mixture":
+            return mixture_nll(out, change)
         if self.kind == "evidential":
             return evidential_loss(out, change)
         if self.kind == "tube":

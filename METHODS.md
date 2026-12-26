@@ -1,125 +1,234 @@
 # Forecasting methodology
 
-## 1. Define what the model can see
+At 10:00 the model sees a history ending at 10:00. It predicts readings at 10:15, 10:30 and 11:00. Each model uses the same history and target times. What changes is how it represents uncertainty.
 
-At a forecast time of 10:00, the input ends at 10:00. The targets are the readings at 10:15, 10:30 and 11:00. The model never receives a future reading as an input, even when predicting the longer horizons.
+[Inputs](#1-prepare-the-inputs) · [Transformer](#2-encode-the-history) · [Models](#3-choose-a-forecasting-method) · [Calibration](#4-calibrate-the-intervals) · [Alerts](#5-estimate-risk-and-flag-readings) · [Evaluation](#6-evaluate-the-forecasts)
 
-[The loader](forecast/data.py) expects a CSV with one row per reading.
+## 1. Prepare the inputs
+
+[The loader](forecast/data.py) expects one row per reading.
 
 | Column | Requirement |
 |---|---|
-| `patient_id` | A nonempty, stable identifier. Use a local pseudonym. |
-| `timestamp` | An ISO 8601 timestamp with a UTC offset, including `Z` for UTC. |
-| `glucose` | A positive, finite value in mg/dL. |
+| `patient_id` | A stable local pseudonym |
+| `timestamp` | ISO 8601 with a UTC offset, including `Z` for UTC |
+| `glucose` | A positive, finite value in mg/dL |
 
-The loader converts times to UTC and sorts each person's readings separately. Duplicate timestamps within a person raise an error. Extra columns are ignored. The integer used for per-person reporting follows the order in which identifiers first appear in the file, starting at 1.
+The loader converts timestamps to UTC, rejects duplicates within a person and sorts each person's readings separately. Person indices start at 1 and follow the order in which identifiers first appear in the file.
 
-Each person's earliest 60% of rows go to training, the next 20% to calibration and the last 20% to testing. Windows are built **after** the split. This measures performance on later readings from the same people. Evaluating a new person would require a different split.
+Each person's earliest 60% of rows go to training, the next 20% to calibration and the last 20% to testing. Windows are built **after** the split. This evaluates later readings for familiar people. Generalization to unseen people would need a different split.
 
-Each window needs 18 historical readings and 12 future five-minute steps. The loader advances one reading at a time. It skips windows containing a missing or irregular time step, including gaps between the forecast time and the final target. Each person needs at least one complete 30-row window in each partition. Split calibration needs at least nine valid windows across people. Adaptive calibration needs at least 24 per person.
+A complete window contains 18 historical readings and 12 future steps on a five-minute grid. The loader advances one row at a time and skips windows that cross gaps. Every person needs at least one complete window per partition. The calibration methods have additional requirements below.
 
-No interpolation is performed. A regular timestamp alone cannot establish when a reading became available. If a file already contains values filled using future observations, remove those values before windowing.
+No interpolation is performed. A regular timestamp alone cannot establish when a reading became available. Exclude readings filled using future observations before constructing windows.
 
-## 2. Predict all horizons together
+## 2. Encode the history
 
-[The Transformer](forecast/model.py) receives two features at each time step. The first is the glucose level, scaled as `glucose / 100 - 1`. The second is the change since the previous reading divided by five. The first change in a window is zero. These fixed scales require no statistics from later observations.
+Let $g_t$ be the last observed glucose value. The horizon $h$ counts five-minute steps. Each training target $y_h$ is a scaled change and $G_h$ is the future reading in mg/dL.
 
-A linear layer projects the two features into 24 dimensions. A learned position vector keeps the readings in order. One encoder layer uses three attention heads to relate the most recent observation to earlier readings. The final position supplies the representation for all three horizons.
+```math
+h\in\{3,6,12\},\qquad G_h=g_{t+h},\qquad y_h=\frac{G_h-g_t}{20}.
+```
 
-The training target at each horizon is the change from the last input, divided by 20 mg/dL. Prediction reverses that transformation. The 60-minute forecast therefore does not depend on feeding the model's 15-minute prediction back as an observation.
+[The Transformer](forecast/model.py) receives two features per time step. It uses zero for the first change in a window. A linear embedding and a learned position vector preserve time order.
 
-## 3. Choose what the model learns
+```math
+x_i=\left(\frac{g_i}{100}-1,\ \frac{g_i-g_{i-1}}{5}\right),\qquad e_i=W x_i+b+p_i.
+```
 
-### Quantile regression
+One encoder layer uses three attention heads. Within a head, query, key and value vectors are projections of the embeddings. Before dropout, attention weights determine how much each observed time step contributes. [Vaswani et al.](https://arxiv.org/abs/1706.03762)
 
-For each horizon, the model learns a median and two positive distances from it. Subtracting one distance and adding the other keeps the lower, middle and upper predictions in order. The interval can be asymmetric.
+```math
+\operatorname{Attention}(Q,K,V)=\operatorname{softmax}\left(\frac{QK^\top}{\sqrt{d_k}}\right)V.
+```
 
-For quantile `q`, define the error as the target minus the prediction. The pinball loss is `max(q × error, (q − 1) × error)`. The training loss averages this quantity over the three quantiles and horizons. The 5th and 95th percentiles form the central 90% interval.
+The last encoded position feeds all three forecasts directly. No prediction becomes an input to a later horizon. To return to mg/dL, add $g_t$ to 20 times the predicted change. Multiply standard deviations by 20 and variances by 400.
 
-### Tube Loss
+## 3. Choose a forecasting method
 
-Use `method="tube"` when the interval itself is the prediction of interest. The model learns a center and a positive radius. Subtracting and adding that radius produces ordered bounds. The center is the interval midpoint, with no assumption that it estimates the conditional median.
+The formulas below describe one horizon unless a sum over horizons is shown. The [training loop](forecast/model.py) averages losses across windows and horizons. Defaults are eight epochs, AdamW with learning rate 0.003 and batches of 128.
 
-[The loss function](forecast/losses.py) uses the symmetric form with a midpoint split. Every target contributes exactly one term. With lower bound `L`, upper bound `U` and midpoint `m`, the 90% version works as follows.
+### Gaussian mixture Transformer
 
-| Target position | Loss |
-|---|---|
-| Below the interval | `0.90 × (L − y)` |
-| From the lower bound up to the midpoint | `0.10 × (y − L)` |
-| From the midpoint through the upper bound | `0.10 × (U − y)` |
-| Above the interval | `0.90 × (y − U)` |
+With `method="mixture"`, [one network](forecast/mixture.py) predicts two Gaussian components per horizon. This is a small example of a [mixture density network](https://www.microsoft.com/en-us/research/publication/mixture-density-networks/). The components describe possible outcomes for a given history. They have no assigned physiological meaning.
 
-A miss pulls the nearer bound outward. An interior reading draws the nearer bound inward. A reading on a boundary contributes zero loss. This example uses the midpoint convention for ties and omits the optional width penalty. See [Anand, Bandyopadhyay and Chandra, equation 11](https://arxiv.org/pdf/2412.06853#page=7).
+For component $k$, the model learns a weight logit $a_{hk}$, mean $\mu_{hk}$ and spread parameter $s_{hk}$. The softmax runs across components **within each horizon**.
 
-### Evidential regression
+```math
+\pi_{hk}=\frac{\exp(a_{hk})}{\sum_{j=1}^{2}\exp(a_{hj})},\qquad
+\sigma_{hk}=\operatorname{softplus}(s_{hk})+0.02.
+```
 
-Use `method="evidential"` to predict a distribution with one forward pass. At each horizon, the Transformer outputs four parameters of a Normal-Inverse-Gamma distribution. The location `m` predicts the change in glucose. The strength `v` and rate `b` are positive, and the shape `a` exceeds one.
+The density of the scaled change combines the two components. The sole training objective is the average negative log likelihood of the three observed changes. The code uses `logsumexp` for numerical stability.
 
-[The training objective](forecast/losses.py) integrates over the unknown Gaussian mean and variance. This gives a Student-t distribution with location `m`, degrees of freedom `2a` and scale `sqrt(b × (1 + v) / (v × a))`. The loss combines its negative log likelihood with `0.01 × |y − m| × (2v + a)`. Here `y` is the scaled change. The extra term penalizes large errors more when the model assigns strong evidence to its prediction. The coefficient is an illustrative default. See [Amini et al., equations 7–10](https://proceedings.neurips.cc/paper/2020/file/aab085461de182608ee9f607f3f7d18f-Paper.pdf).
+```math
+p_h(y)=\sum_{k=1}^{2}\pi_{hk}\,\mathcal{N}(y\mid\mu_{hk},\sigma_{hk}^2),
+\qquad \mathcal{L}=-\frac{1}{3}\sum_{h\in\{3,6,12\}}\log p_h(y_h).
+```
 
-[At prediction time](forecast/uncertainty.py), the code converts location and scale back to mg/dL. SciPy computes the 5th and 95th percentiles and the two tail probabilities. These probabilities reflect the fitted model and require separate evaluation.
+**Why estimate variance at each horizon?** The same history can support a narrow range at 15 minutes and a wider one at 60 minutes. Each horizon learns its own spread, without a constraint that it must increase over time. Total variance includes both the variance within each component and the distance between component means.
+
+```math
+\bar\mu_h=\sum_k\pi_{hk}\mu_{hk},\qquad
+\operatorname{Var}(G_h)=400\sum_k\pi_{hk}\left[\sigma_{hk}^2+(\mu_{hk}-\bar\mu_h)^2\right].
+```
+
+`forecast.variance` reports this quantity. The point forecast is the mixture median, which can differ from its mean. The [alert calculation](#5-estimate-risk-and-flag-readings) uses the full distribution.
 
 ### Gaussian regression
 
-The Gaussian head predicts a mean and a positive standard deviation at each horizon. Gaussian negative log-likelihood penalizes errors relative to the predicted spread and also penalizes excessive spread. Each horizon describes a separate marginal distribution. This implementation does not estimate the probability of a complete future trajectory.
+With `method="gaussian"`, one mean and one positive standard deviation describe each horizon. Up to a constant, the Gaussian negative log likelihood is
 
-### Monte Carlo dropout and deep ensembles
+```math
+\mathcal{L}_h=\log\sigma_h+\frac{(y_h-\mu_h)^2}{2\sigma_h^2}.
+```
 
-[The uncertainty code](forecast/uncertainty.py) uses two ways to obtain multiple Gaussian forecasts.
+The squared error term penalizes a confident miss. The logarithm penalizes excessive spread.
 
-- **Monte Carlo dropout** runs one fitted network 12 times with dropout active. Gradients stay disabled, and the model returns to evaluation mode after the passes.
-- **Deep ensembles** train three networks from independent initializations and run each once with dropout off.
+### Monte Carlo dropout
 
-Each forecast contributes equally to the predictive distribution. At a candidate glucose value, the code averages the component cumulative probabilities. It then uses bisection to locate the 5th, 50th and 95th percentiles of that mixture. Averaging the members' interval endpoints would lose information about disagreement between their centers.
+With `method="dropout"`, a single trained Gaussian model makes 12 passes with different dropout masks. The probability of a reading below a value is averaged across passes. Here $\Phi$ denotes the standard normal cumulative distribution function. [Gal and Ghahramani](https://proceedings.mlr.press/v48/gal16.html)
 
-## 4. Calibrate on validation readings
+```math
+F_h^{\mathrm{MC}}(y)=\frac{1}{12}\sum_{r=1}^{12}\Phi\left(\frac{y-\mu_h^{(r)}}{\sigma_h^{(r)}}\right).
+```
 
-[The fitting pipeline](forecast/pipeline.py) trains for a fixed number of epochs, then collects validation forecasts. The default is eight epochs with AdamW, batches of 128 and a learning rate of 0.003. The seed and epoch count are arguments to `fit`. Keep the calibration segment separate from model selection.
+Gradients remain disabled and the network returns to evaluation mode after the passes.
+
+### Deep ensembles
+
+With `method="ensemble"`, three Gaussian models train from independent initializations. Each model contributes equal weight. [Lakshminarayanan et al.](https://arxiv.org/abs/1612.01474)
+
+```math
+p_h^{\mathrm{ens}}(y)=\frac{1}{3}\sum_{j=1}^{3}\mathcal{N}\left(y\mid\mu_h^{(j)},(\sigma_h^{(j)})^2\right).
+```
+
+For both ensembles and dropout, [the prediction code](forecast/uncertainty.py) inverts the averaged CDF to find the 5th, 50th and 95th percentiles. The same total variance calculation applies with equal weights.
+
+### Quantile regression
+
+With `method="quantile"`, the head predicts a median and two positive distances from it. This keeps the lower, middle and upper quantiles ordered while allowing asymmetric intervals.
+
+```math
+e_q=y_h-\hat y_{h,q},\qquad
+\rho_q(e_q)=\max(qe_q,(q-1)e_q),\qquad q\in\{0.05,0.50,0.95\}.
+```
+
+The model averages this pinball loss over the three quantiles. The outer two give a nominal 90% interval.
+
+### Tube Loss
+
+With `method="tube"`, the model learns a center and a positive radius. The midpoint $m=(L+U)/2$ is the point forecast. It need not be the median. [The symmetric loss](forecast/losses.py) scores each target in exactly one of four regions. [Anand, Bandyopadhyay and Chandra, equation 11](https://arxiv.org/pdf/2412.06853#page=7)
+
+```math
+\mathcal{L}_{\mathrm{tube}}(y)=
+\begin{cases}
+0.90(L-y) & y<L,\\
+0.10(y-L) & L\leq y<m,\\
+0.10(U-y) & m\leq y\leq U,\\
+0.90(y-U) & y>U.
+\end{cases}
+```
+
+An observation outside the interval pulls the nearer bound outward. An interior observation draws the nearer bound inward. The loss is zero at either boundary. This version omits the optional width penalty.
+
+### Evidential regression
+
+With `method="evidential"`, one forward pass predicts four Normal-Inverse-Gamma parameters. The location $m$ predicts the change, the strength $v$ and rate $b$ are positive, and the shape $a$ exceeds one. Integrating over the Gaussian mean and variance yields a Student-t distribution with location $m$, degrees of freedom $\nu$ and scale $s$.
+
+```math
+\nu=2a,\qquad s^2=\frac{b(1+v)}{va},\qquad
+\mathcal{L}_h=-\log t_\nu(y_h\mid m,s)+0.01| y_h-m|(2v+a).
+```
+
+[The extra penalty](forecast/losses.py) increases when a large error accompanies strong evidence. Its coefficient is illustrative. SciPy computes the predictive quantiles and tails after conversion to mg/dL. [Amini et al., equations 7–10](https://proceedings.neurips.cc/paper/2020/file/aab085461de182608ee9f607f3f7d18f-Paper.pdf)
+
+## 4. Calibrate the intervals
+
+[The fitting pipeline](forecast/pipeline.py) estimates interval adjustments using validation readings only. Keep model selection separate from calibration. From here on $L_i$, $U_i$ and $G_i$ denote interval bounds and the observed glucose in mg/dL at one horizon for window $i$.
 
 ### Split conformal calibration
 
-For each horizon, let `L` and `U` be the raw interval bounds and `y` the observed reading.
+The default `calibrator="split"` pools at least nine validation windows across people for each horizon. A score is positive when the observation falls outside its predicted bounds. Let $S_{(k)}$ denote the $k$th smallest score. This expansion-only approach adapts [conformalized quantile regression](https://arxiv.org/abs/1905.03222) to the interval outputs.
 
-1. Measure how far each validation reading falls outside the interval with `max(L − y, y − U)`.
-2. Pool the scores across people for this horizon. With `n` scores, take the value at the one-based rank `ceil(0.90 × (n + 1))` in ascending order.
-3. Replace a negative correction with zero. Subtract the correction from the lower bound and add it to the upper bound. The point forecast stays fixed.
+```math
+S_i=\max(L_i-G_i,G_i-U_i),\qquad
+k=\lceil 0.90(n+1)\rceil,\qquad d=\max(0,S_{(k)}).
+```
 
-This expansion-only version of split conformal calibration never shrinks an interval. The three corrections are stored in `model.offset`. Overlapping windows are dependent, so the target coverage is an empirical goal. It does not guarantee coverage for each person or simultaneous coverage at all three horizons.
+```math
+[L_i',U_i']=[L_i-d,U_i+d].
+```
+
+The three offsets in `model.offset` stay fixed during testing. Calibration changes the interval bounds only. It leaves the point forecast, variance and threshold probabilities unchanged.
 
 ### Adaptive conformal calibration
 
-Set `calibrator="adaptive"` in `fit` and pass `person=test.person` to `predict`. Keep the validation windows in the chronological order returned by `load_windows`. Use the same file's person indices at prediction time. A missing or unknown index raises an error.
+Set `calibrator="adaptive"` and pass `person=test.person` to `predict`. Keep validation windows in chronological order and use person indices from the same `load_windows` call. The [adaptive example](forecast/adaptive.py) requires at least 24 complete validation windows per person.
 
-[The adaptive example](forecast/adaptive.py) uses a separate score distribution and update for each person and horizon. It adapts only on the validation segment. The update follows [Gibbs and Candès, equation 2](https://arxiv.org/pdf/2106.00170). The spacing, clipping and freeze below are choices for this example.
+1. For each person and horizon, sort the first half of the validation scores to form a fixed reference of size $n$. Start the working miss rate $p$ at 0.10.
+2. Use rank $\lceil(n+1)(1-p)\rceil$ and the same nonnegative expansion as above.
+3. Wait for the last reference target. Then advance by three, six or twelve valid windows between updates for the 15-, 30- or 60-minute horizon respectively. This spacing lets the previous target become available before the next update on a complete five-minute grid. Skipped gaps can extend the wait.
+4. After each selected target becomes available, update the working miss rate. The indicator is one for a miss and zero for a covered reading.
 
-1. Sort the interval scores from the first half of that person's validation windows to form a fixed reference. Start the working miss rate `p` at 0.10.
-2. Choose the reference score at rank `ceil((n + 1) × (1 − p))`. Apply only nonnegative expansions. Here `n` is the number of reference scores.
-3. Wait until the final reference outcome is available. For a 30-minute forecast, advance six five-minute windows between updates. The 15- and 60-minute horizons use three and twelve windows respectively. If the loader skips a gap, the wait can be longer.
-4. For each selected forecast, record `miss = 1` if its target falls outside the expanded interval and zero otherwise. Update `p` to `p + 0.02 × (0.10 − miss)` and clip it to the range from `1 / (n + 1)` through `0.50`.
-5. Freeze the final expansion in `model.offset` under that person's index. Predictions on test histories use the stored values without consulting any test outcomes.
+```math
+E_i=\mathbf{1}\{G_i\notin[L_i',U_i']\},\qquad
+p_{i+1}=\operatorname{clip}\left(p_i+0.02(0.10-E_i),\frac{1}{n+1},0.50\right).
+```
 
-A miss lowers the working miss rate and can widen the next interval. A covered reading nudges it in the opposite direction. Several updates may choose the same rank when the reference is short. This validation replay makes no online coverage guarantee.
+A miss lowers $p$ and can widen the next interval. A covered observation nudges it in the opposite direction. Short references can yield the same rank after several updates.
 
-## 5. Evaluate low and high glucose flags
+The update follows [Gibbs and Candès, equation 2](https://arxiv.org/pdf/2106.00170). This example adds spacing, clipping and a final freeze. It stores the last correction for each person and horizon before testing. Neither calibration option updates on test outcomes. Overlapping windows are dependent, so the coverage target is an empirical goal, with no guarantee for each person or all horizons simultaneously.
 
-An interval answers a different question from a threshold probability. Three quantiles or a pair of learned bounds do not specify how probability is distributed between them. The quantile and Tube Loss models therefore leave `low_risk` and `high_risk` unset and return an empty flag list.
+## 5. Estimate risk and flag readings
 
-For a predictive cumulative distribution `F`, the low probability is `F(70)` and the high probability is `1 − F(180)`. Both use the original distribution. Interval expansion does not alter those probabilities. A flag is counted when its probability reaches the chosen cutoff. The example cutoff of 0.30 is an illustration. Set it before test evaluation.
+For the Gaussian mixture, convert the component means and standard deviations to mg/dL. The probability that the reading at horizon $h$ is at or below $g$ is the weighted sum of Gaussian cumulative probabilities.
 
-A 60-minute low flag refers to the reading exactly 60 minutes ahead. A low reading that occurs and resolves earlier is a different outcome. Consecutive flags are counted individually, so the counts do not represent distinct episodes.
+```math
+M_{hk}=g_t+20\mu_{hk},\qquad D_{hk}=20\sigma_{hk},\qquad
+F_h(g)=\sum_k\pi_{hk}\Phi\left(\frac{g-M_{hk}}{D_{hk}}\right).
+```
 
-## 6. Read the evaluation
+The [risk calculation](forecast/uncertainty.py) uses the two tails of the predictive distribution. For the continuous models in this repository, the low and high probabilities are
 
-[The evaluation module](forecast/evaluate.py) separates pooled and per-person metrics at every horizon. People with longer records contribute more windows to the pooled summaries.
+```math
+r_h^{\mathrm{low}}=P(G_h<70)=F_h(70),\qquad
+r_h^{\mathrm{high}}=P(G_h>180)=1-F_h(180).
+```
 
-| Metric | Interpretation |
-|---|---|
-| MAE | Mean absolute difference between the point forecast and the reading, in mg/dL. |
-| PICP | Fraction of readings inside the interval, including both bounds. |
-| MPIW | Mean upper bound minus lower bound, in mg/dL. Check coverage before comparing widths. |
-| Interval score | Width plus 20 times the distance outside a 90% interval. Lower is better. |
-| Recall | Fraction of low or high readings that were flagged. Misses reduce recall. |
-| Precision | Fraction of flags that corresponded to the specified outcome. False flags reduce precision. |
-| Brier score | Mean squared difference between the forecast probability and the binary outcome. Lower is better. |
+`forecast.alerts(cutoff=0.30)` returns separate Boolean flags for hypoglycemia and hyperglycemia without reading any future targets. For a fixed cutoff $\tau$, the rule is
 
-Raw and calibrated intervals appear separately. Precision or recall is `None` when its denominator is zero. The code evaluates forecasts and makes no treatment decisions.
+```math
+A_h^{\mathrm{low}}=\mathbf{1}\{r_h^{\mathrm{low}}\geq\tau\},\qquad
+A_h^{\mathrm{high}}=\mathbf{1}\{r_h^{\mathrm{high}}\geq\tau\}.
+```
+
+The two flags can both be true when substantial probability lies in both tails. A 60-minute flag concerns the reading exactly one hour ahead. It says nothing about an earlier excursion that resolves before then. The cutoff is illustrative and must be fixed before test evaluation. These examples are for retrospective analysis only.
+
+Quantile regression and Tube Loss do not determine a full distribution. Their variance and risk fields are `None`, `alerts()` raises an error and `evaluate` returns an empty flag list.
+
+## 6. Evaluate the forecasts
+
+[The evaluator](forecast/evaluate.py) reports pooled and per-person metrics at every horizon. People with longer records contribute more windows to pooled summaries. Let $N$ count windows and $\hat G_i$ be the point forecast. Mean absolute error and the two interval measures are
+
+```math
+\mathrm{MAE}=\frac{1}{N}\sum_i|G_i-\hat G_i|,\qquad
+\mathrm{PICP}=\frac{1}{N}\sum_i\mathbf{1}\{L_i\leq G_i\leq U_i\}.
+```
+
+```math
+\mathrm{MPIW}=\frac{1}{N}\sum_i(U_i-L_i),\qquad
+\mathrm{IS}_{90}=\frac{1}{N}\sum_i\left[U_i-L_i+20\max(0,L_i-G_i,G_i-U_i)\right].
+```
+
+Check coverage (PICP) alongside mean width (MPIW). A narrow interval can miss many readings. The interval score charges for width and adds a penalty for misses. Lower scores are better. Raw and calibrated intervals appear separately.
+
+For each alert type, let $z_i$ indicate the observed event and $r_i$ its predicted probability. True positives are hits, false positives are false flags and false negatives are missed readings.
+
+```math
+\mathrm{Precision}=\frac{TP}{TP+FP},\qquad
+\mathrm{Recall}=\frac{TP}{TP+FN},\qquad
+\mathrm{Brier}=\frac{1}{N}\sum_i(r_i-z_i)^2.
+```
+
+Precision and recall are `None` when their denominators are zero. The Brier score evaluates the probabilities before applying a cutoff. Consecutive flags count individually, so counts can include several forecasts for one excursion.
