@@ -1,67 +1,58 @@
-"""Interval calibration, interval scores and fixed-cutoff endpoint flags."""
+"""Compare coverage with width, and false flags with missed readings."""
 
-import math
-
-import torch
 from torch import Tensor
 
-from .data import LEADS, MINUTES, Windows
-
-ALPHA = 0.10
-CUTOFF = 0.30
+from .data import HORIZONS, Windows
+from .uncertainty import ALPHA, HIGH, LOW, Prediction
 
 
-def correction(bands: Tensor, target: Tensor) -> Tensor:
-    """A single validation order statistic for each horizon, in mg/dL."""
-    lower, _, upper = bands.unbind(-1)
-    scores = torch.maximum(lower - target, target - upper)
-    k = math.ceil((len(scores) + 1) * (1 - ALPHA))
-    if k > len(scores):
-        raise ValueError("Too few calibration windows for this coverage level")
-    # Only expand. A negative correction could invert a narrow interval.
-    return scores.kthvalue(k, dim=0).values.clamp_min(0)
-
-
-def widen(bands: Tensor, offset: Tensor) -> Tensor:
-    return bands + offset[None, :, None] * bands.new_tensor([-1, 0, 1])
-
-
-def groups(data: Windows):
-    yield "pooled", torch.ones_like(data.person, dtype=torch.bool)
-    for person in data.person.unique().tolist():
-        yield f"S{person + 1}", data.person == person
-
-
-def intervals(data: Windows, bands: Tensor):
+def interval_metrics(y: Tensor, bands: Tensor) -> dict:
     lower, median, upper = bands.unbind(-1)
-    y = data.target
     width = upper - lower
-    penalty = (lower - y).relu() + (y - upper).relu()
-    values = {
-        "mae": (y - median).abs(),
-        "picp": ((lower <= y) & (y <= upper)).float(),
-        "mpiw": width,
-        "interval_score": width + 2 / ALPHA * penalty,
+    outside = (lower - y).relu() + (y - upper).relu()
+    return {
+        "mae": (y - median).abs().mean().item(),
+        "picp": ((lower <= y) & (y <= upper)).float().mean().item(),
+        "mpiw": width.mean().item(),
+        "interval_score": (width + 2 / ALPHA * outside).mean().item(),
     }
-    for who, mask in groups(data):
-        for j, lead in enumerate(LEADS):
-            yield dict(person=who, minutes=lead * MINUTES, n=int(mask.sum()),
-                       **{k: float(v[mask, j].mean()) for k, v in values.items()})
 
 
-def flags(data: Windows, tails: tuple[Tensor, Tensor]):
-    for who, mask in groups(data):
-        for event, prob, truth in (("low", tails[0], data.target < 70),
-                                   ("high", tails[1], data.target > 180)):
-            for j, lead in enumerate(LEADS):
-                p = prob[mask, j]
-                y = truth[mask, j]
-                flagged = p >= CUTOFF
-                hits = int((flagged & y).sum())
-                positives = int(y.sum())
-                total = int(flagged.sum())
-                yield dict(person=who, minutes=lead * MINUTES, event=event, n=len(y),
-                           positives=positives, hits=hits, false_flags=total - hits,
-                           missed=positives - hits, recall=hits / positives if positives else None,
-                           precision=hits / total if total else None,
-                           brier=float((p - y.float()).square().mean()))
+def flag_metrics(probability: Tensor, event: Tensor, cutoff: float) -> dict:
+    flagged = probability >= cutoff
+    hits = int((flagged & event).sum())
+    positives = int(event.sum())
+    total = int(flagged.sum())
+    return {
+        "hits": hits,
+        "missed": positives - hits,
+        "false_flags": total - hits,
+        "recall": hits / positives if positives else None,
+        "precision": hits / total if total else None,
+        "brier": (probability - event.float()).square().mean().item(),
+    }
+
+
+def evaluate(test: Windows, prediction: Prediction, *, cutoff: float = 0.30) -> dict:
+    """Return pooled and per-person summaries, keeping both horizons and tails separate."""
+    if not 0 <= cutoff <= 1:
+        raise ValueError("cutoff must be a probability")
+    if prediction.raw.shape[:2] != test.target.shape:
+        raise ValueError("Forecasts and targets must have matching rows and horizons")
+
+    intervals, flags = [], []
+    groups = ["pooled", *test.person.unique().tolist()]
+    for person in groups:
+        mask = slice(None) if person == "pooled" else test.person == person
+        for j, minutes in enumerate(HORIZONS):
+            y = test.target[mask, j]
+            key = dict(person=person, minutes=minutes, n=len(y))
+            for stage in ("raw", "calibrated"):
+                bands = getattr(prediction, stage)[mask, j]
+                intervals.append(dict(**key, stage=stage, **interval_metrics(y, bands)))
+            for event, p, truth in (("low", prediction.low_risk, y < LOW),
+                                    ("high", prediction.high_risk, y > HIGH)):
+                if p is not None:
+                    metrics = flag_metrics(p[mask, j], truth, cutoff)
+                    flags.append(dict(**key, event=event, **metrics))
+    return {"intervals": intervals, "flags": flags}

@@ -1,7 +1,15 @@
 __pycache__/
 *.py[cod]
 .venv/
-results/
 .pytest_cache/
 .DS_Store
-smoke/
+
+# Keep local records, predictions and checkpoints outside version control.
+data/
+results/
+*.csv
+*.parquet
+*.pt
+*.pth
+*.xlsx
+*.zip

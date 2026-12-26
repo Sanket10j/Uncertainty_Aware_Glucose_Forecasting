@@ -1,63 +1,83 @@
-"""Keep the time axis of each simulated person intact until after windowing."""
+"""Load five-minute CGM readings and construct windows within each split."""
 
+import csv
+import math
+from collections import defaultdict
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
-import numpy as np
 import torch
 from torch import Tensor
 
-MINUTES = 5
 HISTORY = 18
-LEADS = (3, 6, 12)
-STRIDE = 3
-PEOPLE = 6
-
-
-def simulate(seed: int) -> list[Tensor]:
-    """Oscillations, short pulses and correlated noise. No physiological model."""
-    rng = np.random.default_rng(seed)
-    traces = []
-    for person in range(PEOPLE):
-        t = np.arange(2400 + 144 * person)
-        wave = 26 * np.sin(2 * np.pi * t / (86 + 5 * person) + person)
-        slow = 19 * np.cos(2 * np.pi * t / 288 + person / 2)
-        pulse = np.exp(-0.5 * ((np.arange(41) - 20) / 6) ** 2)
-        impulses = rng.choice([0, -39, 50], size=len(t), p=[0.972, 0.012, 0.016])
-        noise = rng.normal(0, 2.6 + 0.45 * person, size=len(t))
-        for i in range(1, len(t)):
-            noise[i] += 0.88 * noise[i - 1]
-        values = 115 + 4 * person + wave + slow + np.convolve(impulses, pulse, "same") + noise
-        traces.append(torch.tensor(values, dtype=torch.float32))
-    return traces
+HORIZONS = (15, 30, 60)
+STEP = 5
+LEADS = tuple(minutes // STEP for minutes in HORIZONS)
 
 
 @dataclass
 class Windows:
-    x: Tensor         # [window, history, feature]
-    last: Tensor      # most recent reading, in original units
-    target: Tensor    # [window, horizon]
-    person: Tensor
-    origin: Tensor    # zero-based index in this person's trace
+    history: Tensor  # [windows, 18], oldest reading first
+    target: Tensor   # [windows, 3], one column per horizon
+    person: Tensor   # local integer index, never a model feature
 
 
-def boundaries(n: int) -> tuple[int, int, int, int]:
-    return 0, 3 * n // 5, 4 * n // 5, n
+def read_csv(path: str | Path):
+    records = defaultdict(dict)
+    with open(path, encoding="utf-8-sig", newline="") as f:
+        reader = csv.DictReader(f)
+        if not {"patient_id", "timestamp", "glucose"}.issubset(reader.fieldnames or []):
+            raise ValueError("Expected patient_id, timestamp and glucose columns")
+        for line, row in enumerate(reader, start=2):
+            person = (row["patient_id"] or "").strip()
+            try:
+                time = datetime.fromisoformat(row["timestamp"])
+                value = float(row["glucose"])
+            except (TypeError, ValueError):
+                raise ValueError(f"Invalid timestamp or glucose at line {line}") from None
+            if not person or time.tzinfo is None or not math.isfinite(value) or value <= 0:
+                raise ValueError(f"Check ID, UTC offset and positive glucose at line {line}")
+            time = time.astimezone(timezone.utc)
+            if time in records[person]:
+                raise ValueError(f"Duplicate timestamp for the same person at line {line}")
+            records[person][time] = value
+    if not records:
+        raise ValueError("No readings found")
+    return records
 
 
-def make_windows(traces: list[Tensor], part: int) -> Windows:
-    """Part 0 fits the network, 1 calibrates intervals, 2 evaluates frozen forecasts."""
-    rows = []
-    for person, trace in enumerate(traces):
-        edges = boundaries(len(trace))
-        start, stop = edges[part:part + 2]
-        fit = trace[:edges[1]]
-        if stop - start < HISTORY + max(LEADS):
-            raise ValueError("Split too short for a complete history and all targets")
-        origin = torch.arange(start + HISTORY - 1, stop - max(LEADS), STRIDE)
-        history = trace[origin[:, None] + torch.arange(1 - HISTORY, 1)]
-        level = (history - fit.mean()) / fit.std().clamp_min(1e-6)
-        change = history.diff(prepend=history[:, :1]) / 5
-        x = torch.stack([level, change], dim=-1)
-        target = trace[origin[:, None] + torch.tensor(LEADS)]
-        rows.append((x, history[:, -1], target, torch.full_like(origin, person), origin))
-    return Windows(*(torch.cat(column) for column in zip(*rows)))
+def windows_in_segment(rows, person: int) -> Windows:
+    """Reject every window that crosses a missing or irregular time step."""
+    size = HISTORY + max(LEADS)
+    if len(rows) < size:
+        raise ValueError(f"Person {person} needs at least {size} rows in each split")
+    times, values = zip(*rows)
+    step = timedelta(minutes=STEP)
+    regular = torch.tensor([b - a == step for a, b in zip(times, times[1:])])
+    valid = regular.unfold(0, size - 1, 1).all(dim=1)
+    if not valid.any():
+        raise ValueError(f"No complete window for person {person} in this split")
+    blocks = torch.tensor(values, dtype=torch.float32).unfold(0, size, 1)[valid]
+    columns = [HISTORY - 1 + lead for lead in LEADS]
+    return Windows(blocks[:, :HISTORY], blocks[:, columns], torch.full((len(blocks),), person))
+
+
+def load_windows(path: str | Path) -> tuple[Windows, Windows, Windows]:
+    """Return chronological training, calibration and test windows, in that order."""
+    train, calibration, test = [], [], []
+    for person, readings in enumerate(read_csv(path).values(), start=1):
+        rows = sorted(readings.items())
+        a, b = 3 * len(rows) // 5, 4 * len(rows) // 5
+        train.append(windows_in_segment(rows[:a], person))
+        calibration.append(windows_in_segment(rows[a:b], person))
+        test.append(windows_in_segment(rows[b:], person))
+
+    def combine(parts):
+        return Windows(
+            torch.cat([p.history for p in parts]),
+            torch.cat([p.target for p in parts]),
+            torch.cat([p.person for p in parts]),
+        )
+
+    return combine(train), combine(calibration), combine(test)
