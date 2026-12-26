@@ -1,0 +1,74 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="544" viewBox="0 0 960 544"
+     role="img" aria-labelledby="title description">
+  <title id="title">From CGM readings to prediction intervals and risk alerts</title>
+  <desc id="description">A Transformer uses the recent history of each person to forecast glucose at 15, 30 and 60 minutes. All methods give intervals calibrated on validation data. Distribution models also give low and high probabilities for separate alerts. Held-out readings are used for evaluation.</desc>
+  <style>
+    text { font-family: Arial, Helvetica, sans-serif; text-anchor: middle; fill: #1b3449 }
+    .title { font-size: 23px; font-weight: 700 }
+    .body { font-size: 19px; fill: #39546a }
+    .label { font-size: 15px; font-weight: 700; letter-spacing: 1.3px }
+    .flow { fill: none; stroke: #5e7588; stroke-width: 2.5; stroke-linejoin: round }
+    .box { fill: #f5f8fb; stroke: #c0cfdb; stroke-width: 1.5 }
+  </style>
+  <rect width="960" height="544" fill="#fff"/>
+
+  <!-- Read the history from left to right, then follow the two output paths. -->
+  <rect class="box" x="18" y="16" width="275" height="116" rx="9"/>
+  <text class="title" x="155.5" y="52">CGM history</text>
+  <text class="body" x="155.5" y="83">Split each person's</text>
+  <text class="body" x="155.5" y="107">readings in time order</text>
+
+  <rect x="343" y="16" width="274" height="116" rx="9" fill="#183c57"/>
+  <text class="title" x="480" y="52" style="fill:#fff">Transformer</text>
+  <text class="body" x="480" y="83" style="fill:#edf5fc">Learn from recent levels</text>
+  <text class="body" x="480" y="107" style="fill:#edf5fc">and changes in glucose</text>
+
+  <rect class="box" x="667" y="16" width="275" height="116" rx="9"/>
+  <text class="title" x="804.5" y="52">Glucose forecasts</text>
+  <text class="body" x="804.5" y="83">Estimate and uncertainty</text>
+  <text class="body" x="804.5" y="107">at 15, 30 and 60 minutes</text>
+
+  <path class="flow" d="M293 74H331 M617 74H655 M804 133V158H241V173 M719 158V173"/>
+  <path fill="#5e7588" d="M329 68l11 6-11 6z M653 68l11 6-11 6z M235 171h12l-6 11z M713 171h12l-6 11z"/>
+
+  <!-- The two small illustrations are schematic, with no patient data. -->
+  <rect x="18" y="185" width="446" height="244" rx="9" fill="#f0f9f7" stroke="#9acfc7" stroke-width="1.5"/>
+  <text class="label" x="241" y="215" style="fill:#12665e">ALL METHODS</text>
+  <text class="title" x="241" y="246">Prediction intervals</text>
+  <g transform="translate(114 259)">
+    <path d="M0 53 C42 54 56 28 92 30 S150 68 254 3 L254 78 C157 98 133 50 92 49 S40 60 0 53Z" fill="#a7dfd6"/>
+    <path d="M0 53 C42 54 56 28 92 30 S150 68 254 3 M0 53 C40 60 51 48 92 49 S157 98 254 78"
+          stroke="#388e84" stroke-width="1.6" fill="none"/>
+    <path d="M0 53 C40 57 56 38 92 39 S151 83 254 40" stroke="#0d655c" stroke-width="3" fill="none"/>
+    <g fill="#0d655c">
+      <circle cx="92" cy="39" r="4.5"/>
+      <circle cx="161" cy="58" r="4.5"/>
+      <circle cx="254" cy="40" r="4.5"/>
+    </g>
+  </g>
+  <text class="body" x="241" y="380">Use validation readings to adjust</text>
+  <text class="body" x="241" y="405">the interval at each horizon.</text>
+
+  <rect x="496" y="185" width="446" height="244" rx="9" fill="#f3f6fc" stroke="#b6c8e0" stroke-width="1.5"/>
+  <text class="label" x="719" y="215" style="fill:#355781">DISTRIBUTION MODELS ONLY</text>
+  <text class="title" x="719" y="246">Low and high glucose alerts</text>
+  <g transform="translate(579 257)">
+    <path d="M0 70 C35 70 46 63 70 46 S108 7 140 7 S186 29 210 46 S245 70 280 70Z" fill="#dae5f5"/>
+    <path d="M0 70 C35 70 46 63 70 46V70Z" fill="#5181be"/>
+    <path d="M210 46 C234 63 245 70 280 70H210Z" fill="#c7663b"/>
+    <path d="M0 70 C35 70 46 63 70 46 S108 7 140 7 S186 29 210 46 S245 70 280 70"
+          fill="none" stroke="#254f7f" stroke-width="2.5"/>
+    <path d="M70 27V73 M210 27V73" fill="none" stroke="#425873" stroke-width="1.8" stroke-dasharray="4 3"/>
+    <path d="M0 70H280" stroke="#71859d" stroke-width="1.3"/>
+    <text x="36" y="95" font-size="17" font-weight="bold" style="fill:#2c5790">Below 70</text>
+    <text x="140" y="95" font-size="16" style="fill:#52667d">mg/dL</text>
+    <text x="246" y="95" font-size="17" font-weight="bold" style="fill:#9e4622">Above 180</text>
+  </g>
+  <text class="body" x="719" y="380">Flag low or high glucose when its</text>
+  <text class="body" x="719" y="405">probability reaches the chosen cutoff.</text>
+
+  <path class="flow" d="M241 430V449H719V430 M480 449V460"/>
+  <path fill="#5e7588" d="M474 458h12l-6 11z"/>
+  <rect class="box" x="18" y="472" width="924" height="56" rx="8"/>
+  <text x="480" y="507" font-size="19"><tspan font-weight="bold">Held-out evaluation</tspan><tspan dx="18">Forecast error, coverage, interval width, false alerts and missed readings</tspan></text>
+</svg>

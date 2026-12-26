@@ -6,6 +6,12 @@ This repository shows how I approach each question in PyTorch. A Transformer rea
 
 The [Gaussian mixture Transformer](METHODS.md#gaussian-mixture-transformer) learns two possible glucose distributions at each horizon. Each has its own mean, variance and weight. The model combines them to estimate a prediction interval and the probabilities of low and high glucose.
 
+## Forecasting pipeline
+
+![CGM history enters a Transformer that forecasts glucose at 15, 30 and 60 minutes. All methods produce calibrated intervals. Distribution models also estimate low and high glucose risk. Both paths are evaluated on held-out readings.](docs/forecasting-pipeline.svg)
+
+The shaded band shows the prediction interval. The two shaded tails show the probabilities of low and high glucose at a single forecast time. Conformal calibration adjusts the interval bounds and leaves those probabilities unchanged.
+
 ## How the code fits together
 
 | Step | What it does |
