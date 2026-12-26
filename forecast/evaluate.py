@@ -3,15 +3,16 @@
 from torch import Tensor
 
 from .data import HORIZONS, Windows
-from .uncertainty import ALPHA, HIGH, LOW, Prediction
+from .losses import ALPHA
+from .uncertainty import HIGH, LOW, Prediction
 
 
 def interval_metrics(y: Tensor, bands: Tensor) -> dict:
-    lower, median, upper = bands.unbind(-1)
+    lower, center, upper = bands.unbind(-1)
     width = upper - lower
     outside = (lower - y).relu() + (y - upper).relu()
     return {
-        "mae": (y - median).abs().mean().item(),
+        "mae": (y - center).abs().mean().item(),
         "picp": ((lower <= y) & (y <= upper)).float().mean().item(),
         "mpiw": width.mean().item(),
         "interval_score": (width + 2 / ALPHA * outside).mean().item(),

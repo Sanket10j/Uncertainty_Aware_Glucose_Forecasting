@@ -93,11 +93,11 @@ class ForecastTests(unittest.TestCase):
                 self.assertEqual(pred.raw.shape, (2, 3, 3))
                 self.assertTrue((pred.calibrated.diff(dim=-1) >= 0).all())
                 self.assertTrue(all(not net.training for net in model.models))
-                self.assertEqual(pred.low_risk is None, method == "quantile")
-                self.assertEqual(pred.high_risk is None, method == "quantile")
+                self.assertEqual(pred.low_risk is None, method in ("quantile", "tube"))
+                self.assertEqual(pred.high_risk is None, method in ("quantile", "tube"))
                 report = evaluate(test, pred)
                 self.assertEqual(len(report["intervals"]), 3 * 3 * 2)
-                self.assertEqual(len(report["flags"]), 0 if method == "quantile" else 3 * 3 * 2)
+                self.assertEqual(len(report["flags"]), 0 if method in ("quantile", "tube") else 3 * 3 * 2)
 
 
 if __name__ == "__main__":

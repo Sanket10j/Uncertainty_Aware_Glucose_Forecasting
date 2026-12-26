@@ -5,16 +5,17 @@ from dataclasses import dataclass
 
 import torch
 from torch import Tensor
+from scipy.stats import t as student_t
 
+from .losses import ALPHA, predictive_t
 from .model import UNIT, Forecaster
 
 LOW, HIGH = 70.0, 180.0
-ALPHA = 0.10
 
 
 @dataclass
 class Prediction:
-    raw: Tensor       # [windows, horizons, 3] for lower, median and upper
+    raw: Tensor       # [windows, horizons, 3] for lower, center and upper
     calibrated: Tensor
     low_risk: Tensor | None
     high_risk: Tensor | None
@@ -51,9 +52,25 @@ def components(models: list[Forecaster], history: Tensor, method: str) -> Tensor
         model.eval()
 
 
+@torch.inference_mode()
+def evidential_forecast(params: Tensor, last: Tensor):
+    """Evaluate the Student-t distribution in mg/dL on the CPU."""
+    dist = predictive_t(params)
+    location = last + UNIT * dist.loc
+    scale = UNIT * dist.scale
+    predictive = student_t(df=dist.df.numpy(), loc=location.numpy(), scale=scale.numpy())
+    lower = location.new_tensor(predictive.ppf(ALPHA / 2))
+    upper = location.new_tensor(predictive.ppf(1 - ALPHA / 2))
+    low_risk = location.new_tensor(predictive.cdf(LOW))
+    high_risk = location.new_tensor(predictive.sf(HIGH))
+    return torch.stack((lower, location, upper), dim=-1), low_risk, high_risk
+
+
 def raw_forecast(models: list[Forecaster], history: Tensor, method: str):
     last = history[:, -1:]
-    if method == "quantile":
+    if method == "evidential":
+        return evidential_forecast(models[0](history), last)
+    if method in ("quantile", "tube"):
         bands = last.unsqueeze(-1) + UNIT * models[0](history)
         return bands, None, None
 
@@ -79,4 +96,4 @@ def correction(bands: Tensor, target: Tensor) -> Tensor:
 
 
 def widen(bands: Tensor, offset: Tensor) -> Tensor:
-    return bands + offset[None, :, None] * bands.new_tensor([-1, 0, 1])
+    return bands + offset.unsqueeze(-1) * bands.new_tensor([-1, 0, 1])
